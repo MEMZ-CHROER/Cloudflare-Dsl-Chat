@@ -1,156 +1,177 @@
 #!/usr/bin/env node
 /**
- * v2 smoke test — verifies v2 worker can deploy and basic structure is valid.
- * Run: node scripts/v2-smoke-test.mjs [worker-name] [domain]
+ * v2 冒烟测试（v2.5.0 镜像架构）— 验证 v2 页面/静态模块树/本地 API + WS 直连 v1
+ *
+ * 新架构要点：
+ * - v2 首页 = v1 chat.html + 注入 /static/enhance.js
+ * - /static/** 由共用模块注册表原样镜像 v1（零改动）
+ * - /api/** 由共用 api-router 本地处理（同域 Cookie 生效，不再 fallback）
+ * - WS 无法跨 worker 升级 → v1 客户端经 enhance.js 把 state.hostname 指到 v1，直连 v1
+ *
+ * 用法：node scripts/v2-smoke-test.mjs
+ * 测试账号：ClaudeTest / 12345678
  */
+import WebSocket from "ws";
 
-const workerName = process.argv[2] || "cloudflare-workers-chat-v2";
-const domain = process.argv[3] || "chatnew.dslirc.indevs.in";
+const BASE_V1 = "https://chat.liuxiyu.cn";
+const BASE_V2 = "https://chatnew.liuxiyu.cn";
+const USERNAME = "ClaudeTest";
+const PASSWORD = "12345678";
+const TEST_ROOM = "v2-smoke-" + Date.now();
 
-console.log("=== v2 Smoke Test ===");
-console.log(`Worker: ${workerName}`);
-console.log(`Domain: ${domain}`);
-console.log("");
-
-// Test 1: Check if v2 files exist
-const fs = await import("fs");
-const path = await import("path");
-
-const v2Files = [
-  "src/v2/index.mjs",
-  "src/v2/chatroom.override.mjs",
-  "src/v2/utils.override.mjs",
-  "src/v2/client/store/store.js",
-  "src/v2/client/app.js",
-  "src/v2/client/modules/auto-discover.js",
-  "src/v2/client/views/chat-shell.js",
-  "src/v2/client/views/v2-chat.html",
-  "src/v2/http.mjs",
-  "src/core/chatroom.mjs",
-  "src/core/utils.mjs",
-  "src/core/registry.mjs",
-  "wrangler.v2.toml",
-];
-
-console.log("Test 1: File existence");
-let allExist = true;
-for (const f of v2Files) {
-  const exists = fs.existsSync(f);
-  console.log(`  ${exists ? "✓" : "✗"} ${f}`);
-  if (!exists) allExist = false;
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: { "Content-Type": "application/json", ...options.headers },
+  });
+  const text = await res.text();
+  try {
+    return { status: res.status, json: JSON.parse(text), text };
+  } catch {
+    return { status: res.status, json: null, text };
+  }
 }
-if (!allExist) {
-  console.error("\n❌ FAIL: Missing v2 files");
+
+let passed = 0;
+let total = 0;
+async function test(name, fn) {
+  total++;
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✅ ${name}`);
+  } catch (e) {
+    console.log(`  ❌ ${name}: ${e.message}`);
+  }
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+async function main() {
+  console.log("=== v2 Smoke Test（v2.5.0 镜像架构）===");
+  console.log(`Room: ${TEST_ROOM}\n`);
+
+  // 1. v2 首页：v1 chat.html + 注入 enhance.js
+  await test("v2 首页 = v1 聊天页 + 增强注入", async () => {
+    const r = await fetchJson(`${BASE_V2}/`);
+    assert(r.status === 200, `HTTP ${r.status}`);
+    assert(r.text.includes("/static/chat/main.js"), "缺少 v1 入口 main.js");
+    assert(r.text.includes("/static/enhance.js"), "缺少 v2 增强注入");
+    assert(r.text.includes("chatlog"), "缺少 v1 DOM 结构");
+  });
+
+  // 2. v2 静态模块树（共用注册表镜像）
+  for (const [path, ct] of [
+    ["/static/chat/main.js", "javascript"],
+    ["/static/chat/state.js", "javascript"],
+    ["/static/chat/websocket.js", "javascript"],
+    ["/static/chat/renderers.js", "javascript"],
+    ["/static/chat/vendor/vue.js", "javascript"],
+    ["/static/chat/style.css", "css"],
+    ["/static/enhance.js", "javascript"],
+  ]) {
+    await test(`v2 静态 ${path}`, async () => {
+      const res = await fetch(BASE_V2 + path);
+      const body = await res.text();
+      assert(res.status === 200, `HTTP ${res.status}`);
+      assert((res.headers.get("content-type") || "").includes(ct), "Content-Type 不对");
+      assert(body.length > 100, "内容过短");
+    });
+  }
+
+  // 3. enhance.js 内容：hostname 指向 v1
+  await test("enhance.js 把 WS 指向 v1", async () => {
+    const r = await fetchJson(`${BASE_V2}/static/enhance.js`);
+    assert(r.text.includes('state.hostname'), "缺少 hostname 覆盖");
+    assert(r.text.includes("chat.liuxiyu.cn"), "未指向 v1 域名");
+  });
+
+  // 4. v2 本地 API 登录（不再 fallback v1）
+  let token = "";
+  await test("v2 本地 /api/login", async () => {
+    const r = await fetchJson(`${BASE_V2}/api/login`, {
+      method: "POST",
+      body: JSON.stringify({ name: USERNAME, password: PASSWORD }),
+    });
+    assert(r.status === 200, `HTTP ${r.status}: ${r.text.slice(0, 100)}`);
+    assert(r.json?.ok, "登录未 ok: " + r.text.slice(0, 100));
+    token = r.json.token;
+    assert(token, "无 token");
+  });
+
+  // 5. v2 房间列表（共享 registry）
+  await test("v2 本地 /api/rooms/list", async () => {
+    const r = await fetchJson(`${BASE_V2}/api/rooms/list`);
+    assert(r.status === 200, `HTTP ${r.status}`);
+    assert(Array.isArray(r.json) || typeof r.json === "object", "非结构化数据");
+  });
+
+  // 6. v1 建私房（POST /api/room 无 name → 64 位新 id）→ v2 读历史（DO 共享，v2 本地 API）
+  await test("v1 创建私房 → v2 读 /messages", async () => {
+    const c = await fetchJson(`${BASE_V1}/api/room`, { method: "POST" });
+    assert(c.status === 200 && /^[0-9a-f]{64}$/.test(c.text.trim()), "v1 建房失败: " + c.text);
+    const roomId = c.text.trim();
+    const m = await fetchJson(`${BASE_V2}/api/room/${roomId}/messages?limit=5`);
+    assert(m.status === 200, `v2 读历史 HTTP ${m.status}`);
+    assert(Array.isArray(m.json), "v2 历史非数组");
+  });
+
+  // 7. v2 域 WS 端点：新架构下应 400（跨 worker 无法升级，引导直连 v1）
+  await test("v2 /websocket 返回 400 提示", async () => {
+    const res = await fetch(`${BASE_V2}/api/room/${encodeURIComponent(TEST_ROOM)}/websocket`);
+    assert(res.status === 400, `HTTP ${res.status}（预期 400）`);
+  });
+
+  // 8. 直连 v1 WS 端到端（v1 客户端走的新链路：token 共享 + 数据共享）
+  await test("v1 域名 WS 收发（v2 token 直连）", async () => {
+    const ws = new WebSocket(`wss://${new URL(BASE_V1).host}/api/room/${encodeURIComponent(TEST_ROOM)}/websocket`, {
+      headers: { Cookie: `token=${token}` },
+    });
+    const ready = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("WS 连接超时")), 10000);
+      ws.on("open", () => {
+        clearTimeout(t);
+        resolve();
+      });
+      ws.on("error", (e) => {
+        clearTimeout(t);
+        reject(e);
+      });
+    });
+    ws.send(JSON.stringify({ name: USERNAME, token, message: "v2smoke-hi" }));
+    // 收广播回显
+    const echoed = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("未收到消息广播")), 8000);
+      ws.on("message", (data) => {
+        try {
+          const m = JSON.parse(String(data));
+          if (m.message === "v2smoke-hi") {
+            clearTimeout(t);
+            resolve(m);
+          }
+        } catch {}
+      });
+    });
+    assert(echoed, "无回显");
+    ws.close();
+    void ready;
+  });
+
+  // 9. v1 回读 v2 链路发的消息（双向共享）
+  await test("v1 读历史含 v2 链路消息", async () => {
+    await new Promise((r) => setTimeout(r, 500));
+    const m = await fetchJson(`${BASE_V1}/api/room/${encodeURIComponent(TEST_ROOM)}/messages?limit=5`);
+    const msgs = Array.isArray(m.json) ? m.json : [];
+    assert(msgs.some((x) => x.message === "v2smoke-hi"), "v1 历史未见消息");
+  });
+
+  console.log(`\n=== 结果: ${passed}/${total} 通过 ===`);
+  process.exit(passed === total ? 0 : 1);
+}
+
+main().catch((e) => {
+  console.error("Fatal:", e);
   process.exit(1);
-}
-console.log("  PASS: All v2 files present\n");
-
-// Test 2: Check wrangler.v2.toml has correct entrypoint
-console.log("Test 2: wrangler.v2.toml configuration");
-const wranglerV2 = fs.readFileSync("wrangler.v2.toml", "utf8");
-const hasEntrypoint = wranglerV2.includes('main = "src/v2/index.mjs"');
-const hasRoute = wranglerV2.includes("chatnew.dslirc.indevs.in");
-console.log(`  ${hasEntrypoint ? "✓" : "✗"} Entrypoint: src/v2/index.mjs`);
-console.log(`  ${hasRoute ? "✓" : "✗"} Route: chatnew.dslirc.indevs.in`);
-if (!hasEntrypoint || !hasRoute) {
-  console.error("\n❌ FAIL: wrangler.v2.toml misconfigured");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-// Test 3: Verify override pattern
-console.log("Test 3: Override pattern validation");
-const overrideContent = fs.readFileSync("src/v2/chatroom.override.mjs", "utf8");
-const extendsCore = overrideContent.includes("extends CoreChatRoom");
-const reExports = overrideContent.includes("export {") && overrideContent.includes("../core/chatroom.mjs");
-console.log(`  ${extendsCore ? "✓" : "✗"} ChatRoom extends core`);
-console.log(`  ${reExports ? "✓" : "✗"} Re-exports from core`);
-if (!extendsCore || !reExports) {
-  console.error("\n❌ FAIL: Override pattern incorrect");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-// Test 4: Store has required methods
-console.log("Test 4: Store API validation");
-const storeContent = fs.readFileSync("src/v2/client/store/store.js", "utf8");
-const hasSubscribe = storeContent.includes("export function subscribe");
-const hasSet = storeContent.includes("export function set");
-const hasPatch = storeContent.includes("export function patch");
-const hasGetState = storeContent.includes("export const getState");
-console.log(`  ${hasSubscribe ? "✓" : "✗"} subscribe()`);
-console.log(`  ${hasSet ? "✓" : "✗"} set()`);
-console.log(`  ${hasPatch ? "✓" : "✗"} patch()`);
-console.log(`  ${hasGetState ? "✓" : "✗"} getState()`);
-if (!hasSubscribe || !hasSet || !hasPatch || !hasGetState) {
-  console.error("\n❌ FAIL: Store missing required methods");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-// Test 5: V2 envelope utilities exist
-console.log("Test 5: V2 envelope utilities");
-const utilsContent = fs.readFileSync("src/v2/utils.override.mjs", "utf8");
-const hasEnvelope = utilsContent.includes("v2Envelope");
-const hasParse = utilsContent.includes("parseV2Envelope");
-console.log(`  ${hasEnvelope ? "✓" : "✗"} v2Envelope()`);
-console.log(`  ${hasParse ? "✓" : "✗"} parseV2Envelope()`);
-if (!hasEnvelope || !hasParse) {
-  console.error("\n❌ FAIL: V2 envelope utilities missing");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-// Test 6: Client app initializes correctly
-console.log("Test 6: Client app structure");
-const appContent = fs.readFileSync("src/v2/client/app.js", "utf8");
-const hasInit = appContent.includes("export function initV2Client");
-const hasWSConnect = appContent.includes("connectWebSocket");
-const hasEnvelopeParse = appContent.includes("parseV2Envelope");
-console.log(`  ${hasInit ? "✓" : "✗"} initV2Client()`);
-console.log(`  ${hasWSConnect ? "✓" : "✗"} connectWebSocket()`);
-console.log(`  ${hasEnvelopeParse ? "✓" : "✗"} parseV2Envelope()`);
-if (!hasInit || !hasWSConnect || !hasEnvelopeParse) {
-  console.error("\n❌ FAIL: Client app missing required functions");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-// Test 7: HTML view exists and references correct modules
-console.log("Test 7: V2 HTML view");
-const htmlContent = fs.readFileSync("src/v2/client/views/v2-chat.html", "utf8");
-const hasModuleScript = htmlContent.includes('type="module"');
-const importsApp = htmlContent.includes("app.js");
-const importsShell = htmlContent.includes("chat-shell.js");
-console.log(`  ${hasModuleScript ? "✓" : "✗"} ES module script`);
-console.log(`  ${importsApp ? "✓" : "✗"} Imports app.js`);
-console.log(`  ${importsShell ? "✓" : "✗"} Imports chat-shell.js`);
-if (!hasModuleScript || !importsApp || !importsShell) {
-  console.error("\n❌ FAIL: V2 HTML view incorrect");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-// Test 8: HTTP handler routes v2 paths correctly
-console.log("Test 8: V2 HTTP handler");
-const httpContent = fs.readFileSync("src/v2/http.mjs", "utf8");
-const routesV2 = httpContent.includes('url.pathname === "/v2"');
-const fallsThrough = httpContent.includes("coreHandleHttp");
-const servesStatic = httpContent.includes("/v2/static/");
-console.log(`  ${routesV2 ? "✓" : "✗"} Routes /v2 path`);
-console.log(`  ${fallsThrough ? "✓" : "✗"} Falls through to core`);
-console.log(`  ${servesStatic ? "✓" : "✗"} Serves /v2/static/ assets`);
-if (!routesV2 || !fallsThrough || !servesStatic) {
-  console.error("\n❌ FAIL: V2 HTTP handler incorrect");
-  process.exit(1);
-}
-console.log("  PASS\n");
-
-console.log("=== All smoke tests PASSED ===");
-console.log("");
-console.log("Next steps:");
-console.log("1. Deploy v2 worker: wrangler deploy --config wrangler.v2.toml");
-console.log("2. Verify DNS: chatnew.dslirc.indevs.in points to worker");
-console.log("3. Test: open https://chatnew.dslirc.indevs.in/v2 in browser");
-console.log("4. Verify WS connection and message flow");
-console.log("5. Run v1 smoke test to confirm no regression: node scripts/v158-offline-live.mjs");
+});
