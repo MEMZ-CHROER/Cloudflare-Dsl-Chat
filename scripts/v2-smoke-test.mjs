@@ -20,16 +20,25 @@ const PASSWORD = "12345678";
 const TEST_ROOM = "v2-smoke-" + Date.now();
 
 async function fetchJson(url, options = {}) {
-  const res = await fetch(url, {
-    ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
-  });
-  const text = await res.text();
-  try {
-    return { status: res.status, json: JSON.parse(text), text };
-  } catch {
-    return { status: res.status, json: null, text };
+  let lastErr;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const res = await fetch(url, {
+        ...options,
+        headers: { "Content-Type": "application/json", ...options.headers },
+      });
+      const text = await res.text();
+      try {
+        return { status: res.status, json: JSON.parse(text), text };
+      } catch {
+        return { status: res.status, json: null, text };
+      }
+    } catch (e) {
+      lastErr = e;
+      if (i < 2) await new Promise((r) => setTimeout(r, 1500)); // 网络抖动重试
+    }
   }
+  throw lastErr;
 }
 
 let passed = 0;
@@ -140,7 +149,10 @@ async function main() {
         reject(e);
       });
     });
-    ws.send(JSON.stringify({ name: USERNAME, token, message: "v2smoke-hi" }));
+    // v1 协议：首条消息注册 {name, token}，message 需注册后再发
+    ws.send(JSON.stringify({ name: USERNAME, token }));
+    await new Promise((r) => setTimeout(r, 1500));
+    ws.send(JSON.stringify({ message: "v2smoke-hi" }));
     // 收广播回显
     const echoed = await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error("未收到消息广播")), 8000);

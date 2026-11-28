@@ -63,8 +63,11 @@ async function main() {
     };
   });
 
+  // v1 协议：首条消息注册 {name, token}，message 需注册后再发
+  ws.send(JSON.stringify({ name: USERNAME, token }));
+  await new Promise((r) => setTimeout(r, 1500));
   // 发消息并验证回显广播
-  ws.send(JSON.stringify({ name: USERNAME, token, message: "v2e2e-hi" }));
+  ws.send(JSON.stringify({ message: "v2e2e-hi" }));
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("未收到回显广播（10s）")), 10000);
     const orig = ws.onmessage;
